@@ -30,11 +30,13 @@ impl Lifecycle {
             Phase::Starting | Phase::Recording | Phase::Saving | Phase::Converting
         )
     }
-    pub fn set_phase(&mut self, phase: Phase) {
+    /// Returns false when a delayed status would undo a requested Stop.
+    pub fn set_phase(&mut self, phase: Phase) -> bool {
         if self.phase == Phase::Saving && matches!(phase, Phase::Starting | Phase::Recording) {
-            return;
+            return false;
         }
         self.phase = phase;
+        true
     }
     pub fn stop(&mut self) {
         if matches!(self.phase, Phase::Starting | Phase::Recording) {

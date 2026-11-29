@@ -1,0 +1,35 @@
+name: Windows native build and portable package
+
+# Manual build only. Adding this file neither runs a remote build nor publishes a release.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-msvc:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install the pinned Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-msvc
+          rustup override set 1.95.0
+      - name: Build, test and package real Windows binaries
+        shell: pwsh
+        run: ./tools/build-windows.ps1
+      - name: Keep build evidence and portable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: capra-windows-x64
+          path: |
+            dist/windows/capra-windows-x64.zip
+            dist/windows/capra-windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 14

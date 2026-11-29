@@ -2,25 +2,38 @@ use crate::{
     lifecycle::Phase,
     settings::{Settings, VideoBackend},
 };
+#[cfg(target_os = "linux")]
 use ashpd::desktop::screencast::{CursorMode, PersistMode, Screencast, SourceType};
 use gstreamer::{self as gst, prelude::*};
 use std::{
-    fs::File,
-    future::Future,
-    os::fd::AsRawFd,
     path::Path,
-    process::Command,
     sync::mpsc::{Receiver, TryRecvError},
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::{future::Future, os::fd::AsRawFd};
+
 pub const MIN_FREE_BYTES: u64 = 256 * 1024 * 1024;
+pub fn log_event(message: std::fmt::Arguments<'_>) {
+    trace_event(message);
+}
+pub(crate) fn trace_event(message: std::fmt::Arguments<'_>) {
+    crate::diagnostics::record(message);
+    if std::env::var_os("CAPRA_TRACE").is_some() {
+        eprintln!("{message}");
+    }
+}
+
 pub fn quote(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 fn stopped(stop: &Receiver<()>) -> bool {
     matches!(stop.try_recv(), Ok(()) | Err(TryRecvError::Disconnected))
 }
+#[cfg(target_os = "linux")]
 async fn interruptible<F, T>(future: F, stop: &Receiver<()>) -> Result<Option<T>, String>
 where
     F: Future<Output = Result<T, ashpd::Error>>,
@@ -45,14 +58,49 @@ impl Drop for PipelineGuard {
 
 /// Only a real EOS is a successful finalization; bus inactivity is not success.
 pub fn finish_pipeline(pipeline: &gst::Pipeline, timeout: Duration) -> Result<(), String> {
-    if !pipeline.send_event(gst::event::Eos::new()) {
-        return Err("無法送出停止事件，MKV 已保留".into());
-    }
-    let bus = pipeline.bus().ok_or("無法取得影音訊息匯流排")?;
     let deadline = Instant::now() + timeout;
+    let bus = pipeline.bus().ok_or("無法取得影音訊息匯流排")?;
+    let sources = pipeline
+        .iterate_sources()
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("無法取得錄影來源: {e}"))?;
+    trace_event(format_args!(
+        "STOP_TRACE source count {}: {:?}",
+        sources.len(),
+        sources.iter().map(|s| s.name()).collect::<Vec<_>>()
+    ));
+    if sources.is_empty() {
+        return Err("無法送出停止事件".into());
+    }
+    // Each source must receive EOS independently. Sending through the whole bin
+    // synchronously can wait on one branch before other mux inputs get their EOS.
+    let mut pending = sources.len();
+    let mut accepted = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    for source in sources {
+        let tx = tx.clone();
+        source.call_async(move |source| {
+            trace_event(format_args!("STOP_TRACE send EOS {} begin", source.name()));
+            let accepted = source.send_event(gst::event::Eos::new());
+            trace_event(format_args!(
+                "STOP_TRACE send EOS {} end {accepted}",
+                source.name()
+            ));
+            let _ = tx.send(accepted);
+        });
+    }
+    drop(tx);
     loop {
+        for sent in rx.try_iter() {
+            pending -= 1;
+            accepted |= sent;
+        }
+        if pending == 0 && !accepted {
+            return Err("無法送出停止事件".into());
+        }
         if Instant::now() >= deadline {
-            return Err("等待錄影收尾逾時，MKV 已保留，可從救援頁重試".into());
+            return Err("等待錄影收尾逾時".into());
         }
         if let Some(msg) = bus.timed_pop_filtered(
             gst::ClockTime::from_mseconds(100),
@@ -60,12 +108,68 @@ pub fn finish_pipeline(pipeline: &gst::Pipeline, timeout: Duration) -> Result<()
         ) {
             match msg.view() {
                 gst::MessageView::Eos(..) => return Ok(()),
-                gst::MessageView::Error(e) => {
-                    return Err(format!("錄影收尾失敗: {}；MKV 已保留", e.error()))
-                }
+                gst::MessageView::Error(e) => return Err(format!("錄影收尾失敗: {}", e.error())),
                 _ => {}
             }
         }
+    }
+}
+
+fn studio_source_supported(backend: VideoBackend, interactive: bool) -> bool {
+    interactive
+        && if cfg!(windows) {
+            matches!(backend, VideoBackend::Auto | VideoBackend::WindowsDesktop)
+        } else {
+            matches!(backend, VideoBackend::Auto | VideoBackend::X11)
+        }
+}
+fn finalize_recording(
+    pipeline: &gst::Pipeline,
+    path: &Path,
+    ended: bool,
+    error: Option<String>,
+) -> Result<bool, String> {
+    crate::recording::trace_event(format_args!("STOP_TRACE eos begin"));
+    let eos = if ended {
+        Ok(())
+    } else {
+        finish_pipeline(pipeline, Duration::from_secs(30))
+    };
+    trace_event(format_args!("STOP_TRACE eos end {eos:?}; null begin"));
+    let closed = pipeline
+        .set_state(gst::State::Null)
+        .map_err(|e| format!("關閉錄影檔失敗: {e}"));
+    trace_event(format_args!("STOP_TRACE null end {closed:?}; sync begin"));
+    let synced = crate::platform::sync_file(path).map_err(|e| format!("寫入 MKV 失敗: {e}"));
+    crate::recording::trace_event(format_args!("STOP_TRACE sync end {synced:?}"));
+    // Report recovery only after closing the sink and checking the actual file.
+    let retained = path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
+    let mut failures = Vec::new();
+    if let Some(error) = error {
+        failures.push(error);
+    }
+    if let Err(error) = eos {
+        failures.push(error);
+    }
+    if let Err(error) = closed {
+        failures.push(error);
+    }
+    if let Err(error) = synced {
+        failures.push(error);
+    }
+    if !retained {
+        failures.push(format!(
+            "未寫入有效錄影資料，沒有可救援的影片（{}）",
+            path.display()
+        ));
+    }
+    if failures.is_empty() {
+        Ok(true)
+    } else {
+        if retained {
+            failures.push(format!("MKV 已保留於 {}，可從救援頁重試", path.display()));
+        }
+        Err(failures.join("；"))
     }
 }
 
@@ -75,14 +179,30 @@ pub fn record(
     stop: &Receiver<()>,
     report: impl Fn(Phase, String),
 ) -> Result<bool, String> {
+    record_with_studio(settings, path, stop, Default::default(), report)
+}
+pub fn record_with_studio(
+    settings: &Settings,
+    path: &Path,
+    stop: &Receiver<()>,
+    control: std::sync::Arc<crate::studio::StudioControl>,
+    report: impl Fn(Phase, String),
+) -> Result<bool, String> {
     async_std::task::block_on(async {
+        #[cfg(target_os = "linux")]
         let mut portal_session = None;
+        #[cfg(target_os = "linux")]
         let mut pipewire_fd = None;
         let result:Result<bool,String>=async {
+   #[cfg(target_os="linux")]
    macro_rules! wait { ($future:expr) => {match interruptible($future,stop).await? {Some(value)=>value,None=>return Ok(false)}}; }
-   let wayland=match settings.video_backend {VideoBackend::Auto=>std::env::var("XDG_SESSION_TYPE").map(|s|s.eq_ignore_ascii_case("wayland")).unwrap_or(false),VideoBackend::WaylandPipeWire=>true,VideoBackend::X11=>false};
    let fps=settings.target_fps;let bitrate=settings.video_bitrate;
-   let source=if wayland{
+   if settings.studio.enabled() && !studio_source_supported(settings.video_backend,crate::platform::interactive_supported()){return Err("互動效果僅支援原生桌面來源（Ubuntu X11／Windows），不支援 Portal 視窗來源".into());}
+   let source:String={
+       #[cfg(target_os="linux")]
+       {
+   let wayland=match settings.video_backend {VideoBackend::Auto=>std::env::var("XDG_SESSION_TYPE").map(|s|s.eq_ignore_ascii_case("wayland")).unwrap_or(false),VideoBackend::WaylandPipeWire=>true,VideoBackend::X11=>false,VideoBackend::WindowsDesktop=>return Err("Windows 畫面來源僅可在 Windows 使用".into())};
+   if wayland{
     report(Phase::Starting,"請在系統視窗選擇要錄製的螢幕或視窗".into());
     let proxy=wait!(Screencast::new());
     portal_session=Some(wait!(proxy.create_session()));
@@ -93,29 +213,32 @@ pub fn record(
     let node_id=response.streams().first().ok_or("未選取任何畫面")?.pipe_wire_node_id();
     let fd=wait!(proxy.open_pipe_wire_remote(session));let raw_fd=fd.as_raw_fd();pipewire_fd=Some(fd);
     format!("pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000")
-   }else{"ximagesrc use-damage=0".into()};
-   if stopped(stop){return Ok(false);}
-   let video=format!("{source} ! videoconvert ! videorate ! video/x-raw,framerate={fps}/1 ! queue ! x264enc tune=zerolatency speed-preset=veryfast bitrate={bitrate} key-int-max={} ! h264parse ! queue ! mux.",fps*2);
-   let sys_dev=device("get-default-sink").map(|s|format!("device={}",quote(&format!("{s}.monitor")))).unwrap_or_default();
-   let mic_dev=device("get-default-source").map(|s|format!("device={}",quote(&s))).unwrap_or_default();
-   let sys=settings.system_volume;let mic=settings.mic_volume;
-   let encode="audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! voaacenc bitrate=192000 ! aacparse ! queue ! mux.";
-   let audio=match(settings.record_system,settings.record_mic){
-    (true,true)=>format!("audiomixer name=mix ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! {encode} pulsesrc {sys_dev} do-timestamp=true ! audioconvert ! audioresample ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! volume volume={sys:.2} ! queue max-size-time=1000000000 ! mix. pulsesrc {mic_dev} do-timestamp=true ! audioconvert ! audioresample ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! volume volume={mic:.2} ! queue max-size-time=1000000000 ! mix."),
-    (true,false)=>format!("pulsesrc {sys_dev} do-timestamp=true ! volume volume={sys:.2} ! {encode}"),
-    (false,true)=>format!("pulsesrc {mic_dev} do-timestamp=true ! volume volume={mic:.2} ! {encode}"),
-    (false,false)=>String::new(),
+   }else{"ximagesrc use-damage=0".into()}
+
+       }
+       #[cfg(target_os="windows")]
+       {"d3d11screencapturesrc monitor-index=0 show-cursor=true do-timestamp=true".into()}
    };
-   let desc=format!("matroskamux name=mux streamable=true max-cluster-duration=2000000000 ! filesink location={} {video} {audio}",quote(&path.to_string_lossy()));
+   if stopped(stop){return Ok(false);}
+   let video=format!("{source} ! videoconvert ! videorate ! video/x-raw,framerate={fps}/1 ! videoconvert ! video/x-raw,format=BGRA ! identity name=studio_overlay ! videoconvert ! queue ! x264enc tune=zerolatency speed-preset=veryfast bitrate={bitrate} key-int-max={} ! h264parse ! queue ! mux.",fps*2);
+   let audio=crate::audio::AudioSession::start(&settings.audio,settings.record_system,settings.record_mic,if settings.system_muted{0.}else{settings.system_volume},if settings.mic_muted{0.}else{settings.mic_volume})?;
+   let mut studio=crate::studio::StudioSession::start(&settings.studio,control)?;
+   let effect_index=usize::from(settings.record_system)+usize::from(settings.record_mic);
+   let effects=studio.audio_branch(effect_index);
+   let audio_branches=audio.pipeline_branches();
+   let desc=format!("matroskamux name=mux streamable=true max-cluster-duration=2000000000 ! filesink location={} {video} {audio_branches} {effects}",quote(&path.to_string_lossy()));
    let pipeline=gst::parse::launch(&desc).map_err(|e|format!("建立錄影管線失敗: {e}"))?.dynamic_cast::<gst::Pipeline>().map_err(|_|"無法建立錄影管線")?;
    let guard=PipelineGuard(pipeline);let pipeline=&guard.0;
+   audio.attach_pipeline(pipeline)?;
+   studio.attach_pipeline(pipeline)?;
    pipeline.set_state(gst::State::Playing).map_err(|e|format!("啟動錄影失敗: {e}"))?;
    report(Phase::Recording,format!("錄影中 → {}",path.display()));
-   let bus=pipeline.bus().ok_or("無法取得錄影訊息")?;let mut last_disk_check=Instant::now();let mut ended=false;
+   let bus=pipeline.bus().ok_or("無法取得錄影訊息")?;let mut last_disk_check=Instant::now();let mut ended=false;let mut runtime_error=None;
    loop{
     if stopped(stop){break;}
+    if let Err(e)=audio.check().and_then(|_|studio.check()){runtime_error=Some(e);break;}
     if let Some(msg)=bus.timed_pop_filtered(gst::ClockTime::from_mseconds(100),&[gst::MessageType::Eos,gst::MessageType::Error]){
-     match msg.view(){gst::MessageView::Eos(..)=>{ended=true;break;},gst::MessageView::Error(e)=>return Err(format!("錄影失敗: {}；MKV 已保留",e.error())),_=>{}}
+     match msg.view(){gst::MessageView::Eos(..)=>{ended=true;break;},gst::MessageView::Error(e)=>{runtime_error=Some(format!("錄影失敗 [{}]: {} ({})",e.src().map(|s|s.path_string().to_string()).unwrap_or_default(),e.error(),e.debug().map(|s|s.to_string()).unwrap_or_default()));break;},_=>{}}
     }
     if last_disk_check.elapsed()>=Duration::from_secs(2){
      let available=fs2::available_space(path.parent().unwrap_or(Path::new("."))).map_err(|e|format!("無法監控磁碟空間: {e}"))?;
@@ -125,34 +248,72 @@ pub fn record(
     }
    }
    report(Phase::Saving,"正在完成 MKV 寫入，請稍候…".into());
-   if !ended{finish_pipeline(pipeline,Duration::from_secs(30))?;}
-   pipeline.set_state(gst::State::Null).map_err(|e|format!("關閉錄影檔失敗: {e}"))?;
-   File::open(path).and_then(|f|f.sync_all()).map_err(|e|format!("寫入 MKV 失敗: {e}"))?;
-   Ok(true)
+   crate::recording::trace_event(format_args!("STOP_TRACE prepare audio begin"));
+   audio.prepare_stop();
+   trace_event(format_args!("STOP_TRACE prepare audio end; click audio begin"));
+   studio.finish_audio();
+   crate::recording::trace_event(format_args!("STOP_TRACE click audio end"));
+   finalize_recording(pipeline,path,ended,runtime_error)
   }.await;
+        #[cfg(target_os = "linux")]
         if let Some(session) = portal_session {
             let _ = async_std::future::timeout(Duration::from_secs(5), session.close()).await;
         }
+        #[cfg(target_os = "linux")]
         drop(pipewire_fd);
         result
     })
 }
-fn device(operation: &str) -> Option<String> {
-    let out = Command::new("pactl").arg(operation).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() || s.starts_with('@') {
-        None
-    } else {
-        Some(s)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_recording_does_not_claim_a_recoverable_mkv() {
+        gst::init().unwrap();
+        let path =
+            std::env::temp_dir().join(format!("capra-empty-stop-{}.mkv", std::process::id()));
+        std::fs::write(&path, b"").unwrap();
+        let pipeline = gst::Pipeline::new();
+        let error =
+            finalize_recording(&pipeline, &path, true, Some("capture source failed".into()))
+                .unwrap_err();
+        assert!(error.contains("capture source failed"));
+        assert!(error.contains("未寫入"));
+        assert!(!error.contains("已保留"));
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn portal_window_source_cannot_use_desktop_studio_geometry() {
+        assert!(!studio_source_supported(
+            VideoBackend::WaylandPipeWire,
+            true
+        ));
+        assert!(!studio_source_supported(VideoBackend::Auto, false));
+        assert!(studio_source_supported(VideoBackend::Auto, true));
+    }
+    #[test]
+    fn runtime_policy_failure_still_finishes_and_syncs_mkv() {
+        gst::init().unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("capra-safe-policy-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("recording_policy_failure.mkv");
+        let description=format!("videotestsrc is-live=true ! video/x-raw,width=160,height=120,framerate=10/1 ! x264enc tune=zerolatency ! h264parse ! matroskamux streamable=true ! filesink location={}",quote(&path.to_string_lossy()));
+        let pipeline = gst::parse::launch(&description)
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            finalize_recording(&pipeline, &path, false, Some("audio route failed".into()))
+                .unwrap_err()
+                .contains("MKV")
+        );
+        assert!(path.metadata().unwrap().len() > 0);
+        crate::media::convert_mkv(&path, true, |_| {}).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn finalization_requires_eos_not_just_an_idle_bus() {
         gst::init().unwrap();
@@ -211,6 +372,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    #[cfg(target_os = "linux")]
     fn closing_before_portal_selection_is_expected_cancellation() {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(()).unwrap();
@@ -233,20 +395,38 @@ mod crash_tests {
     use super::*;
     #[test]
     fn killed_gstreamer_recording_can_be_recovered_as_mp4() {
-        let dir = std::env::temp_dir().join(format!("recorder-crash-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("recorder crash 測試-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mkv = dir.join("recording_interrupted.mkv");
-        let description=format!("matroskamux name=mux streamable=true max-cluster-duration=2000000000 ! filesink location={} videotestsrc is-live=true pattern=snow ! video/x-raw,width=320,height=240,framerate=30/1 ! x264enc tune=zerolatency bitrate=1000 key-int-max=30 ! h264parse ! queue ! mux. audiotestsrc is-live=true ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! voaacenc bitrate=192000 ! aacparse ! queue ! mux.",quote(&mkv.to_string_lossy()));
-        let mut child = Command::new("gst-launch-1.0")
-            .arg("-q")
-            .args(description.split_whitespace())
+        let log = dir.join("capture.log");
+        let mut child = crate::platform::command("gst-launch-1.0")
+            .args(["-q", "matroskamux", "name=mux", "streamable=true", "max-cluster-duration=2000000000", "!", "filesink"])
+            // gst-launch accepts one property per argument and Windows forward-slash paths.
+            .arg(format!("location={}", mkv.to_string_lossy().replace('\\', "/")))
+            .args("videotestsrc is-live=true pattern=snow ! video/x-raw,width=320,height=240,framerate=30/1 ! x264enc tune=zerolatency bitrate=1000 key-int-max=30 ! h264parse ! queue ! mux. audiotestsrc is-live=true ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! voaacenc bitrate=192000 ! aacparse ! queue ! mux.".split_whitespace())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_secs(4));
-        child.kill().unwrap();
+        // A cold Windows plugin registry may still be scanning after four
+        // seconds. Interrupt actual recording data, rather than startup.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ready = loop {
+            if mkv.metadata().is_ok_and(|m| m.len() > 64_000) {
+                break true;
+            }
+            if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let _ = child.kill();
         child.wait().unwrap();
+        assert!(
+            ready,
+            "capture never produced data: {}",
+            std::fs::read_to_string(log).unwrap_or_default()
+        );
         assert!(mkv.metadata().unwrap().len() > 10000);
         let result = crate::media::convert_mkv(&mkv, true, |_| {}).unwrap();
         assert!(mkv.exists());

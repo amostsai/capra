@@ -6,12 +6,15 @@ pub enum VideoBackend {
     Auto,
     WaylandPipeWire,
     X11,
+    WindowsDesktop,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub record_system: bool,
     pub record_mic: bool,
+    pub system_muted: bool,
+    pub mic_muted: bool,
     pub video_backend: VideoBackend,
     pub save_directory: String,
     pub system_volume: f32,
@@ -22,16 +25,20 @@ pub struct Settings {
     pub auto_play: bool,
     pub auto_open_folder: bool,
     pub keep_mkv: bool,
+    pub audio: crate::audio::AudioOptions,
+    pub studio: crate::studio::StudioSettings,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
             record_system: true,
             record_mic: true,
+            system_muted: false,
+            mic_muted: false,
             video_backend: VideoBackend::Auto,
-            save_directory: std::env::var("HOME")
-                .map(|h| format!("{h}/Videos"))
-                .unwrap_or_else(|_| ".".into()),
+            save_directory: crate::platform::videos_directory()
+                .to_string_lossy()
+                .into_owned(),
             system_volume: 0.6,
             mic_volume: 1.5,
             target_fps: 30,
@@ -40,16 +47,13 @@ impl Default for Settings {
             auto_play: false,
             auto_open_folder: false,
             keep_mkv: true,
+            audio: Default::default(),
+            studio: Default::default(),
         }
     }
 }
 pub fn config_path() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
-        })
-        .join("capra/settings.json")
+    crate::platform::config_directory().join("settings.json")
 }
 pub fn load(path: &Path) -> Result<Settings, String> {
     let data = match std::fs::read(path) {
@@ -68,6 +72,7 @@ pub fn load(path: &Path) -> Result<Settings, String> {
     {
         return Err("設定檔含有無效的畫質或音量".into());
     }
+    settings.studio.validate()?;
     Ok(settings)
 }
 pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
@@ -80,10 +85,9 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
     file.write_all(&data)
         .and_then(|_| file.sync_all())
         .map_err(|e| e.to_string())?;
-    std::fs::rename(&temp, path).map_err(|e| format!("儲存設定失敗: {e}"))?;
-    std::fs::File::open(parent)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| e.to_string())
+    drop(file);
+    crate::platform::replace_file(&temp, path).map_err(|e| format!("儲存設定失敗: {e}"))?;
+    crate::platform::sync_directory(parent).map_err(|e| e.to_string())
 }
 #[cfg(test)]
 mod tests {

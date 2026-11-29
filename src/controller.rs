@@ -74,6 +74,7 @@ pub struct RecorderApp {
     config_path: PathBuf,
     pub lifecycle: Lifecycle,
     pub start_time: Option<Instant>,
+    pub recorded_seconds: u64,
     pub status_msg: String,
     worker: Option<Worker>,
     ipc_rx: Receiver<String>,
@@ -82,6 +83,8 @@ pub struct RecorderApp {
     pub manual_mkv: String,
     pub last_output: Option<PathBuf>,
     pub settings_error: Option<String>,
+    pub studio: std::sync::Arc<crate::studio::StudioControl>,
+    global_shortcut: Option<crate::platform::GlobalShortcut>,
 }
 impl RecorderApp {
     pub fn new(ipc_rx: Receiver<String>) -> Self {
@@ -109,11 +112,14 @@ impl RecorderApp {
             } else {
                 ActiveTab::Recovery
             },
+            studio: Default::default(),
+            global_shortcut: None,
             saved_settings: settings.clone(),
             settings,
             config_path,
             lifecycle: Lifecycle::new(),
             start_time: None,
+            recorded_seconds: 0,
             status_msg,
             worker: None,
             ipc_rx,
@@ -156,7 +162,7 @@ impl RecorderApp {
             }
             // Both programs are required before capture so a missing converter is discovered early.
             for tool in ["ffmpeg", "ffprobe"] {
-                if !Command::new(tool)
+                if !crate::platform::command(tool)
                     .arg("-version")
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -187,36 +193,56 @@ impl RecorderApp {
                 return;
             }
         };
+        recording::trace_event(format_args!(
+            "RECORD_START path={} backend={:?} system={} microphone={}",
+            path.display(),
+            self.settings.video_backend,
+            self.settings.record_system,
+            self.settings.record_mic
+        ));
         let prefs = self.settings.clone();
         self.lifecycle.set_phase(Phase::Starting);
+        self.recorded_seconds = 0;
         self.start_time = Some(Instant::now());
         self.conversion_progress = 0.0;
         self.status_msg = "正在請求錄影授權…".into();
+        let studio = self.studio.clone();
         self.worker = Some(Worker::spawn(move |stop, tx| {
-            let result = recording::record(&prefs, &path, &stop, |phase, text| {
-                let _ = tx.send(JobEvent::Status(phase, text));
-            })
-            .and_then(|recorded| {
-                if !recorded {
-                    return Ok(None);
-                }
-                let _ = tx.send(JobEvent::Status(
-                    Phase::Converting,
-                    "正在將 MKV 轉為 MP4…".into(),
-                ));
-                media::convert_mkv(&path, prefs.keep_mkv, |p| {
-                    let _ = tx.send(JobEvent::Progress(p));
+            let result =
+                recording::record_with_studio(&prefs, &path, &stop, studio, |phase, text| {
+                    let _ = tx.send(JobEvent::Status(phase, text));
                 })
-                .map(Some)
-            });
+                .and_then(|recorded| {
+                    if !recorded {
+                        return Ok(None);
+                    }
+                    let _ = tx.send(JobEvent::Status(
+                        Phase::Converting,
+                        "正在將 MKV 轉為 MP4…".into(),
+                    ));
+                    media::convert_mkv(&path, prefs.keep_mkv, |p| {
+                        let _ = tx.send(JobEvent::Progress(p));
+                    })
+                    .map(Some)
+                });
             if !matches!(result, Ok(Some(_))) && path.metadata().is_ok_and(|m| m.len() == 0) {
                 let _ = fs::remove_file(&path);
             }
             let _ = tx.send(JobEvent::Finished(result));
         }));
     }
+    fn freeze_recording_timer(&mut self) {
+        if let Some(started) = self.start_time.take() {
+            self.recorded_seconds = started.elapsed().as_secs();
+        }
+    }
     pub fn stop_recording(&mut self) {
         if matches!(self.lifecycle.phase, Phase::Starting | Phase::Recording) {
+            recording::trace_event(format_args!(
+                "STOP_REQUEST phase={:?}",
+                self.lifecycle.phase
+            ));
+            self.freeze_recording_timer();
             self.lifecycle.stop();
             if let Some(w) = &mut self.worker {
                 w.stop();
@@ -254,15 +280,24 @@ impl RecorderApp {
         for event in events {
             match event {
                 JobEvent::Status(phase, msg) => {
-                    self.lifecycle.set_phase(phase);
+                    recording::trace_event(format_args!(
+                        "WORKER_STATUS phase={phase:?} text={msg}"
+                    ));
+                    if !self.lifecycle.set_phase(phase) {
+                        continue;
+                    }
+                    if matches!(phase, Phase::Saving | Phase::Converting) {
+                        self.freeze_recording_timer();
+                    }
                     self.status_msg = msg;
                 }
                 JobEvent::Progress(value) => self.conversion_progress = value,
                 JobEvent::Finished(result) => {
+                    recording::trace_event(format_args!("WORKER_FINISHED result={result:?}"));
                     if let Some(w) = &mut self.worker {
                         w.completed = true;
                     }
-                    self.start_time = None;
+                    self.freeze_recording_timer();
                     self.lifecycle.finish(result.is_ok());
                     match result {
                         Ok(Some(out)) => {
@@ -280,12 +315,12 @@ impl RecorderApp {
                             }
                             if !self.lifecycle.close_requested {
                                 if self.settings.auto_play {
-                                    let _ = Command::new("xdg-open").arg(&out.mp4).spawn();
+                                    let _ = crate::platform::open_path(&out.mp4);
                                 }
                                 if self.settings.auto_open_folder {
-                                    let _ = Command::new("xdg-open")
-                                        .arg(out.mp4.parent().unwrap_or(Path::new(".")))
-                                        .spawn();
+                                    let _ = crate::platform::open_path(
+                                        out.mp4.parent().unwrap_or(Path::new(".")),
+                                    );
                                 }
                             }
                             self.last_output = Some(out.mp4);
@@ -314,6 +349,16 @@ impl RecorderApp {
         }
     }
     pub fn install_desktop_entry(&mut self) {
+        if cfg!(windows) {
+            self.status_msg = match std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .and_then(|p| crate::platform::install_application_shortcut(&p))
+            {
+                Ok(()) => "已新增 capra 至 Windows 開始選單".into(),
+                Err(e) => format!("新增捷徑失敗: {e}"),
+            };
+            return;
+        }
         let exe_path = std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| "capra".to_string());
@@ -366,42 +411,93 @@ impl RecorderApp {
     }
 
     pub fn register_gnome_global_shortcut(&mut self) {
-        let exe_path = std::env::current_exe()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "capra".to_string());
-
-        let cmd = format!("{exe_path} --toggle");
-        let binding = &self.settings.global_shortcut_key;
-
-        let script = format!(
-            r#"
-            KEY_PATH="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom-capra/"
-            gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "['$KEY_PATH']"
-            gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$KEY_PATH name 'capra 錄影切換'
-            gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$KEY_PATH command '{cmd}'
-            gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$KEY_PATH binding '{binding}'
-            "#
-        );
-
-        match Command::new("bash").arg("-c").arg(&script).output() {
-            Ok(output) if output.status.success() => {
-                self.status_msg = format!("成功將全域快捷鍵 [{binding}] 寫入 Ubuntu 系統設定！");
+        if cfg!(windows) {
+            self.global_shortcut = None;
+            match crate::platform::GlobalShortcut::register(&self.settings.global_shortcut_key) {
+                Ok(shortcut) => {
+                    self.global_shortcut = Some(shortcut);
+                    self.status_msg = "已註冊全域快捷鍵（程式執行期間有效）".into()
+                }
+                Err(e) => self.status_msg = e,
             }
-            Ok(output) => {
-                self.status_msg = format!("寫入失敗: {}", String::from_utf8_lossy(&output.stderr));
-            }
-            Err(e) => {
-                self.status_msg = format!("執行指令失敗: {e}");
-            }
+            return;
         }
+        let result = (|| -> Result<(), String> {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let schema = "org.gnome.settings-daemon.plugins.media-keys";
+            let path =
+                "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom-capra/";
+            let out = Command::new("gsettings")
+                .args(["get", schema, "custom-keybindings"])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+            }
+            let raw = String::from_utf8_lossy(&out.stdout);
+            let mut paths: Vec<String> = raw
+                .split('\'')
+                .enumerate()
+                .filter(|(i, _)| i % 2 == 1)
+                .map(|(_, s)| s.to_string())
+                .collect();
+            if !paths.iter().any(|p| p == path) {
+                paths.push(path.into())
+            }
+            let list = format!(
+                "[{}]",
+                paths
+                    .iter()
+                    .map(|p| format!("'{p}'"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let custom =
+                format!("org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{path}");
+            let command = format!(
+                "\"{}\" --toggle",
+                exe.to_string_lossy()
+                    .replace('\\', "\\\\")
+                    .replace('\"', "\\\"")
+            );
+            for (s, key, value) in [
+                (schema, "custom-keybindings", list),
+                (custom.as_str(), "name", "capra 錄影切換".into()),
+                (custom.as_str(), "command", command),
+                (
+                    custom.as_str(),
+                    "binding",
+                    self.settings.global_shortcut_key.clone(),
+                ),
+            ] {
+                let output = Command::new("gsettings")
+                    .args(["set", s, key, &value])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if !output.status.success() {
+                    return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+                }
+            }
+            Ok(())
+        })();
+        self.status_msg = match result {
+            Ok(()) => format!("已套用全域快捷鍵 {}", self.settings.global_shortcut_key),
+            Err(e) => format!("寫入快捷鍵失敗: {e}"),
+        };
     }
 }
 
 impl RecorderApp {
     pub fn request_close(&mut self) -> bool {
+        recording::trace_event(format_args!(
+            "CLOSE_REQUEST phase={:?} busy={}",
+            self.lifecycle.phase,
+            self.busy()
+        ));
         if !self.busy() {
             return true;
         }
+        self.freeze_recording_timer();
         self.lifecycle.request_close();
         if let Some(worker) = &mut self.worker {
             worker.stop();
@@ -477,11 +573,14 @@ mod worker_tests {
         let settings = Settings::default();
         RecorderApp {
             active_tab: ActiveTab::Recorder,
+            studio: Default::default(),
+            global_shortcut: None,
             saved_settings: settings.clone(),
             settings,
             config_path: PathBuf::new(),
             lifecycle: Lifecycle::new(),
             start_time: None,
+            recorded_seconds: 0,
             status_msg: String::new(),
             worker: None,
             ipc_rx,
@@ -510,6 +609,62 @@ mod worker_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(app.should_close());
+    }
+    #[test]
+    fn stop_freezes_the_displayed_recording_duration() {
+        let mut app = isolated_app();
+        app.lifecycle.set_phase(Phase::Recording);
+        app.start_time = Some(Instant::now() - Duration::from_secs(5));
+        app.stop_recording();
+        assert!(
+            app.start_time.is_none(),
+            "the UI must stop advancing while saving"
+        );
+        assert!(app.busy(), "saving must still keep the recorder busy");
+        assert_eq!(app.recorded_seconds, 5);
+    }
+    #[test]
+    fn stopping_after_two_hours_46_minutes_signals_worker_and_keeps_timer_frozen() {
+        let mut app = isolated_app();
+        app.lifecycle.set_phase(Phase::Recording);
+        app.start_time = Some(Instant::now() - Duration::from_secs(2 * 3600 + 46 * 60));
+        let (ack, received) = channel();
+        let (release, finish) = channel();
+        app.worker = Some(Worker::spawn(move |stop, tx| {
+            stop.recv().unwrap();
+            // A queued startup status must not undo a user's Stop request.
+            tx.send(JobEvent::Status(
+                Phase::Recording,
+                "late recording event".into(),
+            ))
+            .unwrap();
+            ack.send(()).unwrap();
+            finish.recv().unwrap();
+            tx.send(JobEvent::Finished(Ok(None))).unwrap();
+        }));
+        app.stop_recording();
+        received
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Stop must reach the worker");
+        app.poll_worker();
+        assert_eq!(app.lifecycle.phase, Phase::Saving);
+        assert!(app.start_time.is_none());
+        assert!(
+            !app.status_msg.contains("late recording event"),
+            "late status must not claim capture resumed"
+        );
+        assert_eq!(app.recorded_seconds, 9960);
+        assert!(app.busy());
+        assert!(!app.request_close());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.busy() && Instant::now() < deadline {
+            app.poll_worker();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.busy());
+        assert!(app.should_close());
+        assert_eq!(app.recorded_seconds, 9960);
     }
     #[test]
     fn idle_window_can_close_immediately() {

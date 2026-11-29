@@ -27,7 +27,12 @@ def main():
     output.mkdir(exist_ok=True)
     executable = output / "capra"
     if binary != executable:
-        shutil.copy2(binary, executable)
+        # Replacing the inode also works while a previous capra is running.
+        # Never truncate the executable the user may currently be using.
+        with tempfile.TemporaryDirectory(prefix=".capra-package-", dir=output) as temporary:
+            staged_binary = Path(temporary) / "capra"
+            shutil.copy2(binary, staged_binary)
+            staged_binary.replace(executable)
     executable.chmod(0o755)
     with tempfile.TemporaryDirectory(prefix="capra-package-") as temp:
         stage = Path(temp)
@@ -43,7 +48,7 @@ def main():
             "gstreamer1.0-pipewire", "gstreamer1.0-plugins-base",
             "gstreamer1.0-plugins-good", "gstreamer1.0-plugins-bad",
             "gstreamer1.0-plugins-ugly", "gstreamer1.0-libav",
-            "pulseaudio-utils", "libvulkan1", "xdg-utils", "xdg-desktop-portal",
+            "pulseaudio-utils", "pipewire-bin", "libvulkan1", "xdg-utils", "xdg-desktop-portal",
         ]
         dependencies += ", " + ", ".join(runtime)
         instructions = (
@@ -66,6 +71,7 @@ def main():
         shutil.copy2(binary, portable / "capra")
         shutil.copy2(root / "assets/icons/512x512/apps/capra.png", portable / "capra.png")
         (portable / "README.txt").write_text(instructions)
+        shutil.copy2(root / "docs/studio-guide.md", portable / "studio-guide.md")
         with tarfile.open(output / f"{name}.tar.gz", "w:gz") as archive:
             archive.add(portable, arcname=name)
         package = stage / "package"
@@ -84,6 +90,7 @@ def main():
         documentation = package / "usr/share/doc/capra"
         documentation.mkdir(parents=True)
         (documentation / "README.txt").write_text(instructions)
+        shutil.copy2(root / "docs/studio-guide.md", documentation / "studio-guide.md")
         (package / "DEBIAN/control").write_text(
             f"Package: capra\nVersion: {version}\nArchitecture: amd64\n"
             "Section: video\nPriority: optional\nMaintainer: capra contributors\n"

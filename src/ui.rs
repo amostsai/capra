@@ -15,7 +15,10 @@ use gpui_kit::{
     },
     *,
 };
-use std::{path::PathBuf, process::Command, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 fn app_logo() -> std::sync::Arc<Image> {
     static LOGO: std::sync::OnceLock<std::sync::Arc<Image>> = std::sync::OnceLock::new();
@@ -34,6 +37,8 @@ const MUTED: u32 = 0x74838d;
 const LINE: u32 = 0xe5ebef;
 const ACCENT: u32 = 0x087f8c;
 const BACKGROUND: u32 = 0xf5f7fa;
+mod polling;
+mod studio;
 
 pub struct RecorderView {
     pub app: RecorderApp,
@@ -44,6 +49,9 @@ pub struct RecorderView {
     system_volume: Entity<SliderState>,
     mic_volume: Entity<SliderState>,
     picking: bool,
+    audio_apps: Vec<capra::audio::Application>,
+    audio_apps_error: Option<String>,
+    audio_loading: bool,
 }
 impl RecorderView {
     pub fn new(app: RecorderApp, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -122,28 +130,26 @@ impl RecorderView {
             window.focus(&target, cx);
         })
         .detach();
-        cx.spawn_in(window, async move |this, cx| loop {
+        cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(100))
                 .await;
-            if this
-                .update_in(cx, |view, window, cx| {
-                    let was_busy = view.app.busy();
-                    let old_phase = view.app.lifecycle.phase;
-                    view.app.poll_worker();
-                    if view.app.poll_ipc() {
-                        window.activate_window();
-                    }
-                    if view.app.should_close() {
-                        window.remove_window();
-                        return;
-                    }
-                    if was_busy || view.app.busy() || old_phase != view.app.lifecycle.phase {
-                        cx.notify();
-                    }
-                })
-                .is_err()
-            {
+            let keep_polling = polling::poll_view(&this, cx, |view, window, cx| {
+                let was_busy = view.app.busy();
+                let old_phase = view.app.lifecycle.phase;
+                view.app.poll_worker();
+                if view.app.poll_ipc() {
+                    window.activate_window();
+                }
+                if view.app.should_close() {
+                    window.remove_window();
+                    return;
+                }
+                if was_busy || view.app.busy() || old_phase != view.app.lifecycle.phase {
+                    cx.notify();
+                }
+            });
+            if !keep_polling {
                 break;
             }
         })
@@ -157,6 +163,9 @@ impl RecorderView {
             system_volume,
             mic_volume,
             picking: false,
+            audio_apps: Vec::new(),
+            audio_apps_error: None,
+            audio_loading: false,
         }
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -174,9 +183,7 @@ impl RecorderView {
         cx.notify();
     }
     fn open_folder(&self) {
-        let _ = Command::new("xdg-open")
-            .arg(&self.app.settings.save_directory)
-            .spawn();
+        let _ = capra::platform::open_path(Path::new(&self.app.settings.save_directory));
     }
     fn pick(&mut self, directory: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.picking || self.app.busy() {
@@ -328,7 +335,8 @@ impl RecorderView {
                     .child(
                         muted("錄下畫面，也安心保留。\n中斷的錄影可於救援頁處理。")
                             .text_size(px(14.)),
-                    ),
+                    )
+                    .child(muted(format!("版本 {}", capra::APP_VERSION)).text_size(px(14.))),
             )
     }
     fn recorder(&self, cx: &mut Context<Self>) -> Div {
@@ -338,7 +346,7 @@ impl RecorderView {
             .app
             .start_time
             .map(|t| t.elapsed().as_secs())
-            .unwrap_or(0);
+            .unwrap_or(self.app.recorded_seconds);
         let can_stop = matches!(phase, Phase::Starting | Phase::Recording);
         let button_label = if !busy {
             "開始錄影"
@@ -362,10 +370,12 @@ impl RecorderView {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .child(muted(if busy {
-                                "專注你的畫面，錄影正在進行"
-                            } else {
-                                "每個值得記錄的時刻"
+                            .child(muted(match phase {
+                                Phase::Starting => "正在準備錄影與畫面授權",
+                                Phase::Recording => "專注你的畫面，錄影正在進行",
+                                Phase::Saving => "錄影已停止，正在完成影片寫入",
+                                Phase::Converting => "錄影已停止，正在產生 MP4",
+                                _ => "每個值得記錄的時刻",
                             }))
                             .child(
                                 div()
@@ -485,11 +495,16 @@ impl RecorderView {
                     .child(muted("加入你的聲音與講解")),
             );
         let mut backends = div().flex().gap_2();
-        for (id, value, label) in [
-            ("backend-auto", VideoBackend::Auto, "自動偵測"),
-            ("backend-wayland", VideoBackend::WaylandPipeWire, "Wayland"),
-            ("backend-x11", VideoBackend::X11, "X11"),
-        ] {
+        let backend_choices = if cfg!(windows) {
+            vec![("backend-auto", VideoBackend::Auto, "Windows 桌面")]
+        } else {
+            vec![
+                ("backend-auto", VideoBackend::Auto, "自動偵測"),
+                ("backend-wayland", VideoBackend::WaylandPipeWire, "Wayland"),
+                ("backend-x11", VideoBackend::X11, "X11"),
+            ]
+        };
+        for (id, value, label) in backend_choices {
             backends = backends.child(
                 Button::new(id)
                     .label(label)
@@ -536,6 +551,9 @@ impl RecorderView {
             .flex_col()
             .gap_4()
             .child(hero)
+            .when(busy && self.app.settings.studio.canvas, |body| {
+                body.child(self.live_canvas(cx))
+            })
             .child(audio)
             .child(
                 card()
@@ -598,7 +616,7 @@ impl RecorderView {
                         .icon(IconName::Play)
                         .label("播放最後完成的影片")
                         .on_click(move |_, _, _| {
-                            let _ = Command::new("xdg-open").arg(&path).spawn();
+                            let _ = capra::platform::open_path(&path);
                         }),
                 )
             })
@@ -703,6 +721,28 @@ impl RecorderView {
                             })),
                     ),
             )
+            .child(setting_row(
+                "系統音軌靜音",
+                "保留 Desktop Audio 的時間線與音軌，內容改為靜音。",
+                Switch::new("system-track-mute")
+                    .checked(self.app.settings.system_muted)
+                    .disabled(busy)
+                    .on_change(cx.listener(|this, on, _, cx| {
+                        this.app.settings.system_muted = *on;
+                        this.changed(cx)
+                    })),
+            ))
+            .child(setting_row(
+                "麥克風音軌靜音",
+                "保留 Microphone 的時間線與音軌，內容改為靜音。",
+                Switch::new("mic-track-mute")
+                    .checked(self.app.settings.mic_muted)
+                    .disabled(busy)
+                    .on_change(cx.listener(|this, on, _, cx| {
+                        this.app.settings.mic_muted = *on;
+                        this.changed(cx)
+                    })),
+            ))
             .child(
                 div()
                     .flex()
@@ -769,7 +809,11 @@ impl RecorderView {
             .child(
                 Button::new("install-desktop")
                     .icon(IconName::LayoutDashboard)
-                    .label("加入 Ubuntu 應用程式清單")
+                    .label(if cfg!(windows) {
+                        "加入 Windows 開始選單"
+                    } else {
+                        "加入 Ubuntu 應用程式清單"
+                    })
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.app.install_desktop_entry();
@@ -782,6 +826,8 @@ impl RecorderView {
             .gap_4()
             .child(storage)
             .child(audio)
+            .child(self.audio_isolation(cx))
+            .child(self.studio_settings(cx))
             .child(desktop)
             .child(muted("設定會自動儲存。轉換失敗時，一律保留 MKV 原檔。"))
     }
@@ -809,7 +855,7 @@ impl RecorderView {
                     )
                     .child(section(
                         "把未完成的錄影接回來",
-                        "選擇或拖入 MKV，無損轉成可播放的 MP4。",
+                        "選擇或拖入 MKV，保留原始影音並轉成 MP4；多來源錄音會另建預設混音軌。",
                     )),
             )
             .child(Input::new(&self.manual).disabled(busy))
@@ -966,7 +1012,11 @@ impl Render for RecorderView {
             .bg(rgb(BACKGROUND))
             .text_color(rgb(INK))
             .text_size(px(18.))
-            .font_family("Noto Sans CJK TC")
+            .font_family(if cfg!(windows) {
+                "Microsoft JhengHei UI"
+            } else {
+                "Noto Sans CJK TC"
+            })
             .child(self.sidebar(cx))
             .child(
                 div()
@@ -1100,7 +1150,7 @@ impl Render for RecorderView {
                                             .size(px(22.))
                                             .object_fit(ObjectFit::Contain),
                                     )
-                                    .child("capra"),
+                                    .child(format!("capra {}", capra::APP_VERSION)),
                             )
                             .on_close_window(cx.listener(|this, _, window, cx| {
                                 this.close(&CloseRecorder, window, cx)
@@ -1139,7 +1189,11 @@ fn section(title: impl Into<SharedString>, description: impl Into<SharedString>)
         )
         .child(muted(description))
 }
-fn setting_row(title: &'static str, description: &'static str, control: impl IntoElement) -> Div {
+fn setting_row(
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    control: impl IntoElement,
+) -> Div {
     div()
         .flex()
         .items_center()
@@ -1153,7 +1207,7 @@ fn setting_row(title: &'static str, description: &'static str, control: impl Int
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(title)
+                .child(title.into())
                 .child(muted(description)),
         )
         .child(control)

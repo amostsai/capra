@@ -1,0 +1,17 @@
+# Audio backend and verification
+
+`AudioSession::start` constructs one independently encoded AAC branch per enabled source. The explicit Matroska request pads order desktop before microphone; `attach_pipeline` sets stream titles and attaches any native process capture sources. Call `prepare_stop` before pipeline EOS, then drop the pipeline before the session. `check` reports backend health; any error must stop recording and preserve its MKV.
+
+Ubuntu filtering requires PipeWire (`pw-dump`, `pw-link`) and its PulseAudio compatibility service (`pactl`, `pulsesrc`). A session owns a hidden low-priority null sink. Authorized application output ports receive additional links to that sink; existing playback links are retained. The monitor records this sink, including silence when no source matches. New streams are never automatically enrolled before rule matching. Backend graph commands have three-second timeouts. App identifiers use `application.id`, with executable binary as fallback; PIDs and PipeWire object IDs are not persisted. Unknown unidentified playback streams are omitted when filtering.
+
+Windows uses `wasapi2src` process-tree loopback and native WASAPI audio-session enumeration (bundled PowerShell/C# COM helper). Includes deduplicate selected ancestor trees, and can discover new matching trees. Exclusion is restricted to exactly one uniquely identifiable, already-running application tree. It uses one native `exclude-process-tree` source and monitors the original process handle; process exit closes a valve and requires recording to stop. Multiple exclusions, absent targets and ambiguous independent instances are rejected. Full Windows multiple exclusion remains incomplete. Native Windows execution and WASAPI COM enumeration have not been validated on this Linux development host.
+
+GStreamer matroskamux writes the correct native `TrackName`, but also serializes generic `TITLE` tags with GStreamer string quoting (e.g. `"Desktop\ Audio"`). FFprobe can expose that generic tag over the native name. The media module recognizes the GStreamer writer and decodes that representation before writing and validating exact MP4 `title`/`handler_name` values.
+
+Verified on 2026-11-08 on the running Ubuntu PipeWire 1.6.2 / GStreamer 1.28.2 session:
+
+- `./tools/cargo.sh test --no-default-features --lib audio -j2 -- --nocapture`: 9 passed, 2 host-dependent tests ignored; this filter also includes the recorder's audio/remux test and studio click-audio test. Synthetic 440/880 Hz AAC tracks retain order, names, and >20:1 spectral separation in MKV and after `convert_mkv` to MP4. A real muted microphone branch produces one silent track; both sources disabled produces no audio branches.
+- `./tools/cargo.sh test --no-default-features --lib audio::linux -j2 -- --ignored --nocapture --test-threads=1`: 2 passed (16.27 seconds). Three independent playback subprocesses use 440/880/1320 Hz into a private playback sink. Includes, multiple exclusions, empty includes, late sources, process restart, deliberate route failure, capture resource cleanup, and preservation of original playback links are checked. These tests do not reroute user playback.
+- Pure Windows process-policy tests execute on Linux: ancestor deduplication and fail-closed rejection of missing/ambiguous/multiple exclusion targets.
+
+These short tests do not establish one-hour capture stability, real microphone device behavior across removal/reconnection, Windows runtime acceptance, or release readiness.

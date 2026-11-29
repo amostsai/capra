@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real X11 GUI test on an isolated Xvfb display. Requires Xvfb, libXtst, ffprobe.
+"""Real X11 GUI test on an isolated Xvfb display. Requires Xvfb, libXtst, xwininfo, xwd, ImageMagick and FFmpeg.
 Run after cargo build: python3 tests/gui_close_smoke.py target/debug/capra
 Does not capture the user's screen, change desktop settings, or use their config.
 """
@@ -8,22 +8,13 @@ import ctypes.util
 import json
 import os
 from pathlib import Path
-import socket
 import subprocess as S
 import sys
 import tempfile
 import time
 
 binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/capra').resolve())
-probe = socket.socket(socket.AF_UNIX)
-try:
-    probe.connect('/tmp/capra_amos.sock')
-except OSError:
-    pass
-else:
-    raise SystemExit('A recorder is already running; smoke test will not interfere with it.')
-finally:
-    probe.close()
+# Each fixture has a private XDG_CONFIG_HOME and authenticated IPC endpoint.
 x = C.CDLL(ctypes.util.find_library('X11'))
 xt = C.CDLL(ctypes.util.find_library('Xtst'))
 x.XOpenDisplay.argtypes = [C.c_char_p]
@@ -73,6 +64,14 @@ def find_window(display):
     return found
 
 def key(display,window):
+    # GPUI can name its X window before the renderer maps it. Focus requires
+    # a viewable window; waiting for that state avoids a startup timing race.
+    deadline=time.monotonic()+10
+    while time.monotonic()<deadline:
+        attributes=S.check_output(['xwininfo','-display',display_name,'-id',hex(window)],text=True)
+        if 'Map State: IsViewable' in attributes:break
+        time.sleep(.1)
+    else:raise AssertionError('Focus target not viewable: '+attributes)
     x.XSetInputFocus(display,window,2,0)
     code = x.XKeysymToKeycode(display,x.XStringToKeysym(b'F9'))
     xt.XTestFakeKeyEvent(display,code,1,0); xt.XTestFakeKeyEvent(display,code,0,0)
@@ -129,7 +128,7 @@ display = x.XOpenDisplay(display_name.encode())
 assert display
 compositor=None
 if os.environ.get('CAPRA_COMPOSITOR'):
-    compositor=S.Popen([os.environ['CAPRA_COMPOSITOR'],'-d',display_name],stdout=S.DEVNULL,stderr=S.DEVNULL)
+    compositor=S.Popen([os.environ['CAPRA_COMPOSITOR'],'-n','-d',display_name],stdout=S.DEVNULL,stderr=S.DEVNULL)
     time.sleep(.5)
     # The isolated display has no WM. Advertise its client-frame capabilities
     # so GPUI exercises real client-side controls instead of its SSD fallback.
@@ -144,7 +143,7 @@ try:
         with tempfile.TemporaryDirectory(prefix='recorder-gui-') as tmp:
             folder = Path(tmp); config = folder/'config/capra'; config.mkdir(parents=True)
             videos = folder/'videos'; videos.mkdir()
-            (config/'settings.json').write_text(json.dumps({'video_backend':'X11','record_system':False,'record_mic':False,'save_directory':str(videos),'keep_mkv':keep}))
+            (config/'settings.json').write_text(json.dumps({'video_backend':'X11','record_system':False,'record_mic':False,'save_directory':str(videos),'keep_mkv':keep,'studio':{'click_halo':bool(os.environ.get('CAPRA_STUDIO_TEST')),'click_sound':bool(os.environ.get('CAPRA_STUDIO_TEST')),'shortcuts':bool(os.environ.get('CAPRA_STUDIO_TEST')),'canvas':bool(os.environ.get('CAPRA_STUDIO_TEST'))}}))
             env = dict(os.environ,DISPLAY=display_name,XDG_CONFIG_HOME=str(folder/'config'),XDG_SESSION_TYPE='x11',WINIT_UNIX_BACKEND='x11')
             env.pop('WAYLAND_DISPLAY',None)
             app = S.Popen([binary],env=env,stdout=S.PIPE,stderr=S.PIPE)
@@ -185,8 +184,13 @@ try:
                     if not focused:capture(display_name,'settings-input-missing')
                     assert focused, 'Directory input was not focused'
                     for char in str(videos):press(display,char)
-                    time.sleep(.3)
-                    assert json.loads((config/'settings.json').read_text())['save_directory']==str(videos), json.loads((config/'settings.json').read_text())['save_directory']
+                    deadline=time.monotonic()+5
+                    while time.monotonic()<deadline:
+                        if json.loads((config/'settings.json').read_text())['save_directory']==str(videos):break
+                        time.sleep(.05)
+                    else:
+                        capture(display_name,'settings-input-incomplete')
+                        raise AssertionError(json.loads((config/'settings.json').read_text())['save_directory'])
                     click(display,window,130 if compositor is not None else 110,157+inset)
                 def record_control():
                     if os.environ.get('CAPRA_MOUSE_RECORD_TEST'):
@@ -202,6 +206,19 @@ try:
                     time.sleep(.1)
                 else: raise RuntimeError('No recording data was written')
                 time.sleep(.6)
+                if os.environ.get('CAPRA_STUDIO_TEST'):
+                    def chord(names):
+                        codes=[x.XKeysymToKeycode(display,x.XStringToKeysym(name.encode())) for name in names]
+                        for code in codes: xt.XTestFakeKeyEvent(display,code,1,0)
+                        for code in reversed(codes): xt.XTestFakeKeyEvent(display,code,0,0)
+                        x.XFlush(display);time.sleep(.2)
+                    chord(['Control_L','Shift_L','p'])
+                    chord(['Control_L','Alt_L','d'])
+                    xt.XTestFakeMotionEvent(display,-1,200,200,0)
+                    xt.XTestFakeButtonEvent(display,1,1,0);x.XFlush(display);time.sleep(.1)
+                    xt.XTestFakeMotionEvent(display,-1,300,300,0)
+                    xt.XTestFakeButtonEvent(display,1,0,0);x.XFlush(display);time.sleep(.1)
+                    press(display,'Escape');time.sleep(.2)
                 if os.environ.get('CAPRA_MOUSE_RECORD_TEST'):
                     capture(display_name,'recording')
                 if stop_first: record_control()

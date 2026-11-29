@@ -1,18 +1,18 @@
 [package]
 name = "capra"
-version = "0.1.0"
+version = "0.2.4"
 edition = "2021"
 rust-version = "1.95"
 
 [dependencies]
 # GUI 框架
 gpui-kit = { version = "=0.8.1", optional = true }
+gpui-testing = { package = "gpui-pre", version = "=0.3.10", optional = true, features = ["test-support"] }
 
 # GStreamer 多媒體處理
 gstreamer = "0.22"
 
 # Wayland Desktop Portal (請求螢幕錄製權限)
-ashpd = { version = "0.8", features = ["async-std"] }
 async-std = { version = "1.12", features = ["attributes"] }
 
 # 工具庫
@@ -22,10 +22,25 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 fs2 = "0.4"
 rfd = "0.14"
+gstreamer-app = "0.22"
+gstreamer-video = "0.22"
+tiny-skia = "0.11"
+getrandom = "0.3"
+
+[build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.8", features = ["async-std"] }
+x11rb = { version = "0.13", features = ["record", "shape", "xfixes", "render", "xinput"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_System_Threading"] }
 
 [features]
 default = ["gpui-ui"]
 gpui-ui = ["dep:gpui-kit"]
+ui-test-support = ["gpui-ui", "dep:gpui-testing"]
 
 [[bin]]
 name = "capra"

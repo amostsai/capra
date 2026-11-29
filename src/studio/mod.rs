@@ -413,6 +413,11 @@ impl StudioSession {
             String::new()
         }
     }
+    /// Hide native input feedback as soon as recording stops, even if a driver
+    /// takes time to finalize. Keep the video redaction probe until teardown.
+    pub fn stop_input(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
     pub fn finish_audio(&mut self) {
         self.audio_stop.store(true, Ordering::Release);
         if let Some(t) = self.audio.take() {

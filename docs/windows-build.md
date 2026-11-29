@@ -77,3 +77,21 @@ This candidate removes force-live from the Windows audio mixers, dispatches sour
 ## 0.2.3 completion status correction
 
 The updated candidate is `dist/windows-0.2.3/capra-windows-x64.zip`. Extract to a new folder and exit the previous application before running `capra.cmd`. The completion polling now retries transient unavailable GPUI window contexts instead of permanently exiting. Actual capture/finalization/conversion must still finish before settings unlock. See [validation notes](validation-0.2.3.md) for native VM evidence and remaining audio limitations.
+
+## 0.2.4 Windows 11 x64
+
+Package: `dist/windows-0.2.4/capra-windows-x64.zip`. Extract the entire archive to a new folder, exit the older version, and run `capra.cmd`. Keep `capra.exe`, the DLLs, `gstreamer/` and the bundled FFmpeg tools together.
+
+Version 0.2.4 shows its version in the sidebar and window title, rejects delayed Starting/Recording status messages after Stop, and writes nonblocking local lifecycle diagnostics under `%APPDATA%\capra\diagnostics`. It retains the existing default Playback Mix plus original audio stems and the MKV retention preference. The encoder remains H.264 (x264); hardware H.265 has not been added.
+
+See [Windows 0.2.4 validation](validation-0.2.4-windows.md) for the checks actually completed. Native Windows 11 desktop/WASAPI testing for this exact build is separate from Wine media-tool and PE tests.
+
+
+## 0.2.5 Windows stop deadlock correction
+
+Use `dist/windows-0.2.5/capra-windows-x64.zip`, extract completely into a new folder, and launch `capra.cmd` after exiting the old version. The D3D11 stop path now sends ordered EOS at the downstream peer through an idle pad probe, avoiding the capture source's blocked EOS/state-lock path. Pipeline shutdown waits at most five seconds and is not retried by the guard destructor. A failed shutdown retains MKV, skips conversion/deletion, and reports an error; restart Capra before another capture if native cleanup is still pending. Native input feedback stops when stopping the recording. See [0.2.5 validation and limitations](validation-0.2.5-windows.md).
+
+
+## 0.2.6 Windows delayed-frame correction
+
+Use `dist/windows-0.2.6/capra-windows-x64.zip`. Extract the entire package to a Windows local disk and run `capra.cmd`. Windows capture now uses `videorate drop-only=true`: 30/60 FPS is the maximum rate; sparse frames retain their actual timestamps instead of creating large batches of duplicates before the overlay and encoder. This prevents delayed captures from amplifying processing lag and holding the video EOS path. The bounded shutdown and MKV retention safeguards from 0.2.5 remain. See [0.2.6 validation](validation-0.2.6-windows.md).

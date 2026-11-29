@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "capra"
-version = "0.2.4"
+version = "0.2.6"
 dependencies = [
  "ashpd 0.8.2",
  "async-std",

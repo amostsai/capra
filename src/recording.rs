@@ -49,16 +49,61 @@ where
         }
     }
 }
-struct PipelineGuard(gst::Pipeline);
+// A timed-out native state change must not strand the recorder worker or be
+// retried synchronously by Drop. Keep the pipeline alive in its cleanup thread.
+static PENDING_SHUTDOWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct ShutdownTicket;
+impl Drop for ShutdownTicket {
+    fn drop(&mut self) {
+        PENDING_SHUTDOWNS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+struct PipelineGuard(gst::Pipeline, std::cell::Cell<bool>);
+impl PipelineGuard {
+    fn new(pipeline: gst::Pipeline) -> Self {
+        Self(pipeline, std::cell::Cell::new(false))
+    }
+    fn close(&self) -> Result<(), String> {
+        if self.1.replace(true) {
+            return Err("錄影管線已開始關閉，不重複等待".into());
+        }
+        let pipeline = self.0.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        PENDING_SHUTDOWNS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let ticket = ShutdownTicket;
+        std::thread::Builder::new()
+            .name("capra-pipeline-close".into())
+            .spawn(move || {
+                let result = pipeline
+                    .set_state(gst::State::Null)
+                    .map(|_| ())
+                    .map_err(|e| format!("關閉錄影檔失敗: {e}"));
+                drop(pipeline);
+                drop(ticket);
+                let _ = tx.send(result);
+            })
+            .map_err(|e| format!("無法啟動錄影管線關閉工作: {e}"))?;
+        rx.recv_timeout(Duration::from_secs(5)).map_err(|_| {
+            "關閉錄影管線逾時；請關閉並重新啟動 Capra，MKV 尚未確認完成寫入".to_string()
+        })?
+    }
+}
 impl Drop for PipelineGuard {
     fn drop(&mut self) {
-        let _ = self.0.set_state(gst::State::Null);
+        if !self.1.get() {
+            let _ = self.close();
+        }
     }
 }
 
 /// Only a real EOS is a successful finalization; bus inactivity is not success.
 pub fn finish_pipeline(pipeline: &gst::Pipeline, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
+    trace_event(format_args!(
+        "STOP_TRACE clock name={:?} running={:?}",
+        pipeline.clock().map(|c| c.name()),
+        pipeline.current_running_time()
+    ));
     let bus = pipeline.bus().ok_or("無法取得影音訊息匯流排")?;
     let sources = pipeline
         .iterate_sources()
@@ -82,12 +127,39 @@ pub fn finish_pipeline(pipeline: &gst::Pipeline, timeout: Duration) -> Result<()
         let tx = tx.clone();
         source.call_async(move |source| {
             trace_event(format_args!("STOP_TRACE send EOS {} begin", source.name()));
-            let accepted = source.send_event(gst::event::Eos::new());
-            trace_event(format_args!(
-                "STOP_TRACE send EOS {} end {accepted}",
-                source.name()
-            ));
-            let _ = tx.send(accepted);
+            if source.name() == "capra_desktop_capture" {
+                // Do not enter GstBaseSrc::send_event for D3D11: its unlock /
+                // streaming-lock path can deadlock and retain the state lock.
+                // An IDLE probe orders EOS after the current frame, directly
+                // on the downstream peer. Later frames encounter downstream EOS.
+                let Some(pad) = source.static_pad("src") else {
+                    let _ = tx.send(false);
+                    return;
+                };
+                let name = source.name();
+                pad.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
+                    trace_event(format_args!(
+                        "STOP_TRACE desktop IDLE enter {name} thread={:?}",
+                        std::thread::current().id()
+                    ));
+                    trace_event(format_args!("STOP_TRACE desktop peer EOS begin {name}"));
+                    let accepted = pad
+                        .peer()
+                        .is_some_and(|peer| peer.send_event(gst::event::Eos::new()));
+                    trace_event(format_args!(
+                        "STOP_TRACE desktop downstream EOS {name} end {accepted}"
+                    ));
+                    let _ = tx.send(accepted);
+                    gst::PadProbeReturn::Remove
+                });
+            } else {
+                let accepted = source.send_event(gst::event::Eos::new());
+                trace_event(format_args!(
+                    "STOP_TRACE send EOS {} end {accepted}",
+                    source.name()
+                ));
+                let _ = tx.send(accepted);
+            }
         });
     }
     drop(tx);
@@ -115,6 +187,37 @@ pub fn finish_pipeline(pipeline: &gst::Pipeline, timeout: Duration) -> Result<()
     }
 }
 
+fn install_eos_trace(pipeline: &gst::Pipeline) {
+    for element in pipeline.iterate_elements().into_iter().flatten() {
+        for pad in element.pads() {
+            let name = format!("{}:{}", element.name(), pad.name());
+            pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if info
+                    .event()
+                    .is_some_and(|e| matches!(e.view(), gst::EventView::Eos(_)))
+                {
+                    trace_event(format_args!(
+                        "STOP_TRACE pad EOS {name} thread={:?}",
+                        std::thread::current().id()
+                    ));
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+    }
+}
+
+fn video_rate_element(windows: bool) -> &'static str {
+    if windows {
+        // A slow capture/overlay/encoder must not generate more work by
+        // filling every timestamp gap with duplicate frames. Keep the real
+        // capture timestamps and cap the maximum rate instead.
+        "videorate drop-only=true"
+    } else {
+        "videorate"
+    }
+}
+
 fn studio_source_supported(backend: VideoBackend, interactive: bool) -> bool {
     interactive
         && if cfg!(windows) {
@@ -124,11 +227,12 @@ fn studio_source_supported(backend: VideoBackend, interactive: bool) -> bool {
         }
 }
 fn finalize_recording(
-    pipeline: &gst::Pipeline,
+    guard: &PipelineGuard,
     path: &Path,
     ended: bool,
     error: Option<String>,
 ) -> Result<bool, String> {
+    let pipeline = &guard.0;
     crate::recording::trace_event(format_args!("STOP_TRACE eos begin"));
     let eos = if ended {
         Ok(())
@@ -136,9 +240,13 @@ fn finalize_recording(
         finish_pipeline(pipeline, Duration::from_secs(30))
     };
     trace_event(format_args!("STOP_TRACE eos end {eos:?}; null begin"));
-    let closed = pipeline
-        .set_state(gst::State::Null)
-        .map_err(|e| format!("關閉錄影檔失敗: {e}"));
+    let closed = guard.close();
+    if let Err(error) = closed {
+        trace_event(format_args!("STOP_TRACE null failed {error}"));
+        // The sink may still be open. Do not sync, convert, delete, or claim
+        // successful finalization while the native cleanup thread is blocked.
+        return Err(format!("{error}；原始檔保留於 {}", path.display()));
+    }
     trace_event(format_args!("STOP_TRACE null end {closed:?}; sync begin"));
     let synced = crate::platform::sync_file(path).map_err(|e| format!("寫入 MKV 失敗: {e}"));
     crate::recording::trace_event(format_args!("STOP_TRACE sync end {synced:?}"));
@@ -149,9 +257,6 @@ fn finalize_recording(
         failures.push(error);
     }
     if let Err(error) = eos {
-        failures.push(error);
-    }
-    if let Err(error) = closed {
         failures.push(error);
     }
     if let Err(error) = synced {
@@ -188,6 +293,12 @@ pub fn record_with_studio(
     control: std::sync::Arc<crate::studio::StudioControl>,
     report: impl Fn(Phase, String),
 ) -> Result<bool, String> {
+    if stopped(stop) {
+        return Ok(false);
+    }
+    if PENDING_SHUTDOWNS.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        return Err("前次影音來源仍未關閉，請重新啟動 Capra 後再錄影".into());
+    }
     async_std::task::block_on(async {
         #[cfg(target_os = "linux")]
         let mut portal_session = None;
@@ -217,10 +328,11 @@ pub fn record_with_studio(
 
        }
        #[cfg(target_os="windows")]
-       {"d3d11screencapturesrc monitor-index=0 show-cursor=true do-timestamp=true".into()}
+       {"d3d11screencapturesrc name=capra_desktop_capture monitor-index=0 show-cursor=true do-timestamp=true".into()}
    };
    if stopped(stop){return Ok(false);}
-   let video=format!("{source} ! videoconvert ! videorate ! video/x-raw,framerate={fps}/1 ! videoconvert ! video/x-raw,format=BGRA ! identity name=studio_overlay ! videoconvert ! queue ! x264enc tune=zerolatency speed-preset=veryfast bitrate={bitrate} key-int-max={} ! h264parse ! queue ! mux.",fps*2);
+   let rate=video_rate_element(cfg!(windows));
+   let video=format!("{source} ! videoconvert ! {rate} ! video/x-raw,framerate={fps}/1 ! videoconvert ! video/x-raw,format=BGRA ! identity name=studio_overlay ! videoconvert ! queue ! x264enc tune=zerolatency speed-preset=veryfast bitrate={bitrate} key-int-max={} ! h264parse ! queue ! mux.",fps*2);
    let audio=crate::audio::AudioSession::start(&settings.audio,settings.record_system,settings.record_mic,if settings.system_muted{0.}else{settings.system_volume},if settings.mic_muted{0.}else{settings.mic_volume})?;
    let mut studio=crate::studio::StudioSession::start(&settings.studio,control)?;
    let effect_index=usize::from(settings.record_system)+usize::from(settings.record_mic);
@@ -228,10 +340,12 @@ pub fn record_with_studio(
    let audio_branches=audio.pipeline_branches();
    let desc=format!("matroskamux name=mux streamable=true max-cluster-duration=2000000000 ! filesink location={} {video} {audio_branches} {effects}",quote(&path.to_string_lossy()));
    let pipeline=gst::parse::launch(&desc).map_err(|e|format!("建立錄影管線失敗: {e}"))?.dynamic_cast::<gst::Pipeline>().map_err(|_|"無法建立錄影管線")?;
-   let guard=PipelineGuard(pipeline);let pipeline=&guard.0;
+   let guard=PipelineGuard::new(pipeline);let pipeline=&guard.0;
    audio.attach_pipeline(pipeline)?;
    studio.attach_pipeline(pipeline)?;
+   install_eos_trace(pipeline);
    pipeline.set_state(gst::State::Playing).map_err(|e|format!("啟動錄影失敗: {e}"))?;
+   trace_event(format_args!("PIPELINE_CLOCK name={:?} running={:?}",pipeline.clock().map(|c|c.name()),pipeline.current_running_time()));
    report(Phase::Recording,format!("錄影中 → {}",path.display()));
    let bus=pipeline.bus().ok_or("無法取得錄影訊息")?;let mut last_disk_check=Instant::now();let mut ended=false;let mut runtime_error=None;
    loop{
@@ -249,11 +363,12 @@ pub fn record_with_studio(
    }
    report(Phase::Saving,"正在完成 MKV 寫入，請稍候…".into());
    crate::recording::trace_event(format_args!("STOP_TRACE prepare audio begin"));
+   studio.stop_input();
    audio.prepare_stop();
    trace_event(format_args!("STOP_TRACE prepare audio end; click audio begin"));
    studio.finish_audio();
    crate::recording::trace_event(format_args!("STOP_TRACE click audio end"));
-   finalize_recording(pipeline,path,ended,runtime_error)
+   finalize_recording(&guard,path,ended,runtime_error)
   }.await;
         #[cfg(target_os = "linux")]
         if let Some(session) = portal_session {
@@ -268,15 +383,153 @@ pub fn record_with_studio(
 mod tests {
     use super::*;
     #[test]
+    fn delayed_desktop_frames_do_not_create_a_backlog_that_blocks_stop() {
+        use std::sync::{
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+            Arc,
+        };
+        gst::init().unwrap();
+        let desc = format!("appsrc name=capra_desktop_capture is-live=true format=time caps=video/x-raw,format=BGRA,width=16,height=16,framerate=30/1 ! {} ! identity name=slow sleep-time=10000 ! fakesink sync=false", video_rate_element(true));
+        let guard = PipelineGuard::new(
+            gst::parse::launch(&desc)
+                .unwrap()
+                .downcast::<gst::Pipeline>()
+                .unwrap(),
+        );
+        let source = guard
+            .0
+            .by_name("capra_desktop_capture")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSrc>()
+            .unwrap();
+        let (entered, received) = std::sync::mpsc::channel();
+        let frames = Arc::new(AtomicUsize::new(0));
+        let last = Arc::new(AtomicU64::new(0));
+        let count = frames.clone();
+        let pts = last.clone();
+        guard
+            .0
+            .by_name("slow")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(buffer) = info.buffer() {
+                    pts.store(buffer.pts().unwrap().nseconds(), Ordering::Release);
+                    if count.fetch_add(1, Ordering::AcqRel) == 2 {
+                        let _ = entered.send(());
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        guard.0.set_state(gst::State::Playing).unwrap();
+        // Sparse input is realistic when a slow transform/encoder holds the
+        // capture thread. Filling the gap costs more work and amplifies lag.
+        for stamp in [0, 33_333_333, 20_000_000_000] {
+            let mut buffer = gst::Buffer::from_mut_slice(vec![255u8; 16 * 16 * 4]);
+            let b = buffer.get_mut().unwrap();
+            b.set_pts(gst::ClockTime::from_nseconds(stamp));
+            b.set_duration(gst::ClockTime::from_nseconds(33_333_333));
+            source.push_buffer(buffer).unwrap();
+        }
+        received.recv_timeout(Duration::from_secs(2)).unwrap();
+        let stopped = finish_pipeline(&guard.0, Duration::from_millis(250));
+        let closed = guard.close();
+        assert!(closed.is_ok());
+        assert!(stopped.is_ok(), "sparse video must stop without draining hundreds of duplicates: {stopped:?}; frames={}",frames.load(Ordering::Acquire));
+        assert_eq!(frames.load(Ordering::Acquire), 3);
+        assert_eq!(
+            last.load(Ordering::Acquire),
+            20_000_000_000,
+            "preserve real timestamps rather than compressing the recording"
+        );
+    }
+
+    #[test]
+    fn desktop_eos_bypasses_a_source_that_cannot_forward_eos() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(
+            "videotestsrc name=capra_desktop_capture is-live=true ! queue ! fakesink",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let guard = PipelineGuard::new(pipeline);
+        let source = guard.0.by_name("capra_desktop_capture").unwrap();
+        // Model the capture source failing to forward EOS. The downstream
+        // encoder/mux must still receive an ordered EOS without that call.
+        source.static_pad("src").unwrap().add_probe(
+            gst::PadProbeType::EVENT_DOWNSTREAM,
+            |_, info| {
+                if info
+                    .event()
+                    .is_some_and(|e| matches!(e.view(), gst::EventView::Eos(_)))
+                {
+                    gst::PadProbeReturn::Drop
+                } else {
+                    gst::PadProbeReturn::Ok
+                }
+            },
+        );
+        guard.0.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let result = finish_pipeline(&guard.0, Duration::from_millis(800));
+        assert!(
+            result.is_ok(),
+            "capture source EOS must be bypassed: {result:?}"
+        );
+    }
+
+    #[test]
+    fn blocked_pipeline_close_has_a_deadline() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(
+            "videotestsrc is-live=true ! identity name=slow sleep-time=7000000 ! fakesink",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let (entered, wait) = std::sync::mpsc::sync_channel(1);
+        pipeline
+            .by_name("slow")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                let _ = entered.try_send(());
+                gst::PadProbeReturn::Remove
+            });
+        pipeline.set_state(gst::State::Playing).unwrap();
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("capra-blocked-close-{}.mkv", std::process::id()));
+        std::fs::write(&path, b"retained recording").unwrap();
+        let guard = PipelineGuard::new(pipeline);
+        let started = Instant::now();
+        let result = finalize_recording(&guard, &path, true, None);
+        drop(guard);
+        let elapsed = started.elapsed();
+        let (_stop, receiver) = std::sync::mpsc::channel();
+        assert!(record(&Settings::default(), &path, &receiver, |_, _| {})
+            .unwrap_err()
+            .contains("前次影音來源仍未關閉"));
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "shutdown blocked for {elapsed:?}"
+        );
+        assert!(result.unwrap_err().contains("關閉錄影管線逾時"));
+    }
+
+    #[test]
     fn empty_recording_does_not_claim_a_recoverable_mkv() {
         gst::init().unwrap();
         let path =
             std::env::temp_dir().join(format!("capra-empty-stop-{}.mkv", std::process::id()));
         std::fs::write(&path, b"").unwrap();
-        let pipeline = gst::Pipeline::new();
-        let error =
-            finalize_recording(&pipeline, &path, true, Some("capture source failed".into()))
-                .unwrap_err();
+        let guard = PipelineGuard::new(gst::Pipeline::new());
+        let error = finalize_recording(&guard, &path, true, Some("capture source failed".into()))
+            .unwrap_err();
         assert!(error.contains("capture source failed"));
         assert!(error.contains("未寫入"));
         assert!(!error.contains("已保留"));
@@ -305,8 +558,9 @@ mod tests {
             .unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();
         std::thread::sleep(Duration::from_millis(400));
+        let guard = PipelineGuard::new(pipeline);
         assert!(
-            finalize_recording(&pipeline, &path, false, Some("audio route failed".into()))
+            finalize_recording(&guard, &path, false, Some("audio route failed".into()))
                 .unwrap_err()
                 .contains("MKV")
         );
@@ -321,7 +575,7 @@ mod tests {
             .unwrap()
             .dynamic_cast::<gst::Pipeline>()
             .unwrap();
-        let guard = PipelineGuard(pipeline);
+        let guard = PipelineGuard::new(pipeline);
         let sink = guard.0.by_name("sink").unwrap();
         sink.static_pad("sink").unwrap().add_probe(
             gst::PadProbeType::EVENT_DOWNSTREAM,
@@ -348,8 +602,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("recorder-gst-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("recording_test.mkv");
-        let desc=format!("matroskamux name=mux streamable=true max-cluster-duration=2000000000 ! filesink location={} videotestsrc is-live=true ! video/x-raw,width=160,height=120,framerate=30/1 ! x264enc tune=zerolatency key-int-max=30 ! h264parse ! queue ! mux. audiotestsrc is-live=true ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! voaacenc bitrate=192000 ! aacparse ! queue ! mux.",quote(&path.to_string_lossy()));
-        let guard = PipelineGuard(
+        let desc=format!("matroskamux name=mux streamable=true max-cluster-duration=2000000000 ! filesink location={} videotestsrc name=capra_desktop_capture is-live=true ! video/x-raw,width=160,height=120,framerate=30/1 ! x264enc tune=zerolatency key-int-max=30 ! h264parse ! queue ! mux. audiotestsrc is-live=true ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! voaacenc bitrate=192000 ! aacparse ! queue ! mux.",quote(&path.to_string_lossy()));
+        let guard = PipelineGuard::new(
             gst::parse::launch(&desc)
                 .unwrap()
                 .dynamic_cast::<gst::Pipeline>()

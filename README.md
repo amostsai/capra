@@ -43,16 +43,22 @@ Rust 桌面錄影工具，使用 **GPUI Component / GPUI Kit 0.8.1** 介面。Ub
 本機產出的檔案位於 `dist/`：
 
 - `capra`：可直接啟動的 Ubuntu 26.04 x86_64 執行檔，執行 `./dist/capra`。
-- `capra_0.2.1_ubuntu26.04_amd64.deb`：Ubuntu 26.04 x86_64 安裝套件。
+- `capra_0.2.4_ubuntu26.04_amd64.deb`：Ubuntu 26.04 x86_64 安裝套件。
 - `capra-0.2.4-ubuntu26.04-x86_64.tar.gz`：執行檔及執行說明。
 - `SHA256SUMS`：檔案校驗碼。
 
-安裝方式：`sudo apt install ./dist/capra_0.2.1_ubuntu26.04_amd64.deb`。
+安裝方式：`sudo apt install ./dist/capra_0.2.4_ubuntu26.04_amd64.deb`。
 此版本在 Ubuntu 26.04 建置，不能視為 Ubuntu 22.04／24.04 相容版本；舊版需要另外使用對應的建置環境。
 
 重新打包：先完成 release 建置，再執行 `python3 tools/package-ubuntu.py target/release/capra`。打包工具依主機套件資料庫產生原生函式庫版本需求，不包含個人設定或錄影。
 
 直接執行的 Ubuntu 版本仍需要系統已安裝 GStreamer、FFmpeg 等執行相依套件；應用程式音訊隔離另需要 `pipewire-bin`。Windows 原生及交叉建置／封裝方式見 [Windows 說明](docs/windows-build.md)，原生執行驗證狀態須依建置紀錄確認，不能以編譯成功代替實機驗收。
+
+### Windows 11 發行檔
+
+`dist/windows-0.2.6/capra-windows-x64.zip`：Windows 11 x64 完整套件，內含執行檔、GStreamer、FFmpeg 與必要 DLL。請先結束舊版，完整解壓縮到新資料夾，再執行 `capra.cmd`；不可只複製 `capra.exe`。介面顯示版本 0.2.6，修正 Windows 在畫面處理落後時的補幀積壓及停止收尾，編碼仍為 H.264。診斷紀錄位於 `%APPDATA%\capra\diagnostics`。
+
+[本版驗證範圍與限制](docs/validation-0.2.6-windows.md)會區分 Windows PE／Wine 測試與原生 Windows 11 錄影驗收。
 
 ### 從原始碼建置
 
@@ -73,7 +79,7 @@ cargo build --release
 
 ## 驗證
 
-Windows 0.2.3 完成狀態更新修正見 [驗證紀錄](docs/validation-0.2.3.md)。0.2.2 停止錄影修正見 [驗證紀錄](docs/validation-0.2.2.md)。Ubuntu 發行檔仍為已交付的 0.2.1；0.2.1 的播放混音修正見 [驗證紀錄](docs/validation-0.2.1.md)。0.2.0 的實際測試範圍與尚未完成項目見 [驗證紀錄](docs/validation-0.2.0.md)。
+Windows 0.2.3 完成狀態更新修正見 [驗證紀錄](docs/validation-0.2.3.md)。0.2.2 停止錄影修正見 [驗證紀錄](docs/validation-0.2.2.md)。Ubuntu 0.2.4 的停止及版本顯示修正見 [驗證紀錄](docs/validation-0.2.4.md)；0.2.1 的播放混音修正見 [驗證紀錄](docs/validation-0.2.1.md)。0.2.0 的實際測試範圍與尚未完成項目見 [驗證紀錄](docs/validation-0.2.0.md)。
 
 ```bash
 # 核心測試不需要載入 GPU 介面，可在無螢幕環境執行
